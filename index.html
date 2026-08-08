@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SalesLive | Live Sales Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="app-shell">
+        <aside class="sidebar" aria-label="Primary navigation">
+            <div class="brand">
+                <div class="brand-mark">SL</div>
+                <span>SalesLive</span>
+            </div>
+            <nav class="nav-list">
+                <a class="nav-item active" href="#dashboard" aria-current="page"><span>Dashboard</span></a>
+                <a class="nav-item" href="#activity"><span>Live Activity</span></a>
+                <a class="nav-item" href="#sales"><span>Sales</span></a>
+                <a class="nav-item" href="#allTables"><span>All Tables</span></a>
+                <a class="nav-item" href="#analytics"><span>Analytics</span></a>
+                <a class="nav-item" href="#settings"><span>Settings</span></a>
+            </nav>
+        </aside>
+
+        <main class="main-content">
+            <header class="topbar">
+                <div>
+                    <h1>Live Sales Dashboard</h1>
+                    <p>Real-time sales performance</p>
+                </div>
+                <div class="topbar-actions">
+                    <div id="connectionStatus" class="connection disconnected" role="status">
+                        <span class="status-dot"></span>
+                        <span>Disconnected</span>
+                    </div>
+                    <button id="refreshButton" class="icon-button" type="button" aria-label="Refresh dashboard" title="Refresh">
+                        <span aria-hidden="true">Refresh</span>
+                    </button>
+                    <time id="currentDateTime" class="clock"></time>
+                </div>
+            </header>
+
+            <section id="connectionError" class="connection-error hidden">
+                <div>
+                    <strong id="connectionErrorTitle">Unable to connect to live sales data.</strong>
+                    <span id="connectionErrorText">Check your Supabase configuration and network connection.</span>
+                </div>
+                <button id="retryButton" type="button">Retry Connection</button>
+            </section>
+
+            <section id="dashboard" class="kpi-grid" aria-label="Sales KPIs">
+                <article class="kpi-card">
+                    <div class="kpi-icon revenue-icon" aria-hidden="true">₹</div>
+                    <div>
+                        <p>Total Revenue</p>
+                        <strong id="totalRevenue" class="skeleton-text">Loading</strong>
+                        <span id="totalRevenueHelp">Completed sales only</span>
+                    </div>
+                </article>
+                <article class="kpi-card">
+                    <div class="kpi-icon orders-icon" aria-hidden="true">#</div>
+                    <div>
+                        <p>Total Orders</p>
+                        <strong id="totalOrders" class="skeleton-text">Loading</strong>
+                        <span id="totalOrdersHelp">Filtered order count</span>
+                    </div>
+                </article>
+                <article class="kpi-card">
+                    <div class="kpi-icon avg-icon" aria-hidden="true">Ø</div>
+                    <div>
+                        <p>Average Order Value</p>
+                        <strong id="averageOrderValue" class="skeleton-text">Loading</strong>
+                        <span id="averageOrderHelp">Revenue divided by orders</span>
+                    </div>
+                </article>
+                <article class="kpi-card">
+                    <div class="kpi-icon today-icon" aria-hidden="true">↗</div>
+                    <div>
+                        <p>Today's Revenue</p>
+                        <strong id="todayRevenue" class="skeleton-text">Loading</strong>
+                        <span id="todayRevenueHelp">Completed sales today</span>
+                    </div>
+                </article>
+            </section>
+
+            <section class="filter-bar" aria-label="Sales filters">
+                <label>
+                    <span>Search</span>
+                    <input id="searchInput" type="search" placeholder="Order, customer, product">
+                </label>
+                <label>
+                    <span>Status</span>
+                    <select id="statusFilter">
+                        <option value="">All</option>
+                        <option value="completed">Completed</option>
+                        <option value="pending">Pending</option>
+                        <option value="cancelled">Cancelled</option>
+                        <option value="refunded">Refunded</option>
+                    </select>
+                </label>
+                <label>
+                    <span>Category</span>
+                    <select id="categoryFilter">
+                        <option value="">All</option>
+                    </select>
+                </label>
+                <label>
+                    <span>Region</span>
+                    <select id="regionFilter">
+                        <option value="">All</option>
+                    </select>
+                </label>
+                <label>
+                    <span>Start Date</span>
+                    <input id="startDateFilter" type="date">
+                </label>
+                <label>
+                    <span>End Date</span>
+                    <input id="endDateFilter" type="date">
+                </label>
+                <button id="clearFiltersButton" type="button">Clear Filters</button>
+            </section>
+
+            <section id="analytics" class="analytics-grid">
+                <article class="panel chart-panel wide">
+                    <div class="panel-heading">
+                        <h2>Revenue Over Time</h2>
+                        <span>Completed sales</span>
+                    </div>
+                    <div class="chart-wrap"><canvas id="revenueChart"></canvas></div>
+                </article>
+                <article class="panel chart-panel">
+                    <div class="panel-heading">
+                        <h2>Sales by Category</h2>
+                        <span>Revenue split</span>
+                    </div>
+                    <div class="chart-wrap"><canvas id="categoryChart"></canvas></div>
+                </article>
+                <article class="panel chart-panel">
+                    <div class="panel-heading">
+                        <h2>Sales by Region</h2>
+                        <span>Revenue by market</span>
+                    </div>
+                    <div class="chart-wrap"><canvas id="regionChart"></canvas></div>
+                </article>
+            </section>
+
+            <section class="content-grid">
+                <article id="sales" class="panel sales-panel">
+                    <div class="panel-heading">
+                        <h2>Recent Sales</h2>
+                        <span id="tableCount">0 orders</span>
+                    </div>
+                    <div id="salesTableState" class="table-state">Loading sales...</div>
+                    <div class="table-scroll">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Order ID</th>
+                                    <th>Customer</th>
+                                    <th>Product</th>
+                                    <th>Category</th>
+                                    <th>Amount</th>
+                                    <th>Status</th>
+                                    <th>Date</th>
+                                </tr>
+                            </thead>
+                            <tbody id="salesTableBody"></tbody>
+                        </table>
+                    </div>
+                </article>
+
+                <article id="activity" class="panel activity-panel">
+                    <div class="panel-heading">
+                        <h2>Live Activity</h2>
+                        <span>Latest events</span>
+                    </div>
+                    <div id="activityList" class="activity-list">
+                        <div class="empty-state">Activity will appear here.</div>
+                    </div>
+                </article>
+            </section>
+
+            <section id="allTables" class="panel all-tables-panel">
+                <div class="panel-heading">
+                    <h2>All Tables</h2>
+                    <span id="allTablesCount">Loading tables...</span>
+                </div>
+                <div id="allTablesGrid" class="tables-grid"></div>
+            </section>
+        </main>
+    </div>
+
+    <div id="saleModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+        <div class="modal-backdrop" data-close-modal></div>
+        <div class="modal-card">
+            <button class="modal-close" type="button" aria-label="Close sale details" data-close-modal>×</button>
+            <h2 id="modalTitle">Sale Details</h2>
+            <dl id="modalDetails" class="details-list"></dl>
+        </div>
+    </div>
+
+    <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+    <script src="supabase.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>
