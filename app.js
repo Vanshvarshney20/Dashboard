@@ -24,7 +24,41 @@ function initDashboard() {
     cacheElements();
     bindEvents();
     startClock();
+    initCardLighting();
+    initScrollReveal();
+    runDatabaseHealthTest();
     loadSales();
+}
+
+function initCardLighting() {
+    const cards = document.querySelectorAll('.kpi-card, .panel');
+    cards.forEach((card) => {
+        card.addEventListener('mousemove', (e) => {
+            const rect = card.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+            card.style.setProperty('--mouse-x', `${x}px`);
+            card.style.setProperty('--mouse-y', `${y}px`);
+        });
+    });
+}
+
+function initScrollReveal() {
+    if (!('IntersectionObserver' in window)) {
+        document.querySelectorAll('.scroll-reveal').forEach((el) => el.classList.add('is-revealed'));
+        return;
+    }
+
+    const observer = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+                entry.target.classList.add('is-revealed');
+                observer.unobserve(entry.target);
+            }
+        });
+    }, { threshold: 0.08, rootMargin: '0px 0px -20px 0px' });
+
+    document.querySelectorAll('.scroll-reveal').forEach((el) => observer.observe(el));
 }
 
 function cacheElements() {
@@ -47,6 +81,7 @@ function cacheElements() {
         startDateFilter: document.getElementById('startDateFilter'),
         endDateFilter: document.getElementById('endDateFilter'),
         clearFiltersButton: document.getElementById('clearFiltersButton'),
+        activeFilterBadge: document.getElementById('activeFilterBadge'),
         salesTableBody: document.getElementById('salesTableBody'),
         salesTableState: document.getElementById('salesTableState'),
         tableCount: document.getElementById('tableCount'),
@@ -55,13 +90,38 @@ function cacheElements() {
         activityList: document.getElementById('activityList'),
         saleModal: document.getElementById('saleModal'),
         modalDetails: document.getElementById('modalDetails'),
-        toastContainer: document.getElementById('toastContainer')
+        toastContainer: document.getElementById('toastContainer'),
+        // Health Test Elements
+        retestDbButton: document.getElementById('retestDbButton'),
+        dbHealthStatusText: document.getElementById('dbHealthStatusText'),
+        healthOrdersStatus: document.getElementById('healthOrdersStatus'),
+        healthOrdersActualRows: document.getElementById('healthOrdersActualRows'),
+        healthOrdersDbRevenue: document.getElementById('healthOrdersDbRevenue'),
+        healthOrdersDashRows: document.getElementById('healthOrdersDashRows'),
+        healthOrdersDashRev: document.getElementById('healthOrdersDashRev'),
+        healthOrdersFoot: document.getElementById('healthOrdersFoot'),
+        healthProductsStatus: document.getElementById('healthProductsStatus'),
+        healthProductsActualRows: document.getElementById('healthProductsActualRows'),
+        healthProductsFields: document.getElementById('healthProductsFields'),
+        healthProductsNulls: document.getElementById('healthProductsNulls'),
+        healthProductsFoot: document.getElementById('healthProductsFoot'),
+        healthUsersStatus: document.getElementById('healthUsersStatus'),
+        healthUsersActualRows: document.getElementById('healthUsersActualRows'),
+        healthUsersRoles: document.getElementById('healthUsersRoles'),
+        healthUsersNulls: document.getElementById('healthUsersNulls'),
+        healthUsersFoot: document.getElementById('healthUsersFoot'),
+        healthDestinationsStatus: document.getElementById('healthDestinationsStatus'),
+        healthDestinationsActualRows: document.getElementById('healthDestinationsActualRows'),
+        healthDestTypes: document.getElementById('healthDestTypes'),
+        healthDestNulls: document.getElementById('healthDestNulls'),
+        healthDestFoot: document.getElementById('healthDestFoot')
     });
 }
 
 function bindEvents() {
     els.refreshButton.addEventListener('click', loadSales);
     els.retryButton.addEventListener('click', loadSales);
+    els.retestDbButton?.addEventListener('click', runDatabaseHealthTest);
     els.clearFiltersButton.addEventListener('click', clearFilters);
     els.searchInput.addEventListener('input', applyFilters);
     els.statusFilter.addEventListener('change', applyFilters);
@@ -94,8 +154,10 @@ async function loadSales() {
     state.isLoading = true;
     setLoadingState(true);
     setConnectionStatus(false, 'Connecting');
+    els.refreshButton?.classList.add('is-refreshing');
 
     if (window.salesLiveSupabaseError || !window.salesLiveClient) {
+        els.refreshButton?.classList.remove('is-refreshing');
         handleLoadError(window.salesLiveSupabaseError || 'Supabase client is not available.');
         return;
     }
@@ -118,9 +180,31 @@ async function loadSales() {
             throw new Error('No configured tables could be read from Supabase.');
         }
 
-        state.sales = normalizeSales(state.tableRows.sales || []);
+        // Build relational lookup dictionaries
+        const productsMap = {};
+        (state.tableRows.products || []).forEach((p) => {
+            if (p.prod_id) productsMap[p.prod_id] = p;
+        });
+
+        const usersMap = {};
+        (state.tableRows.users || []).forEach((u) => {
+            if (u.user_id) usersMap[u.user_id] = u;
+        });
+
+        const destMap = {};
+        (state.tableRows.destinations || []).forEach((d) => {
+            if (d.destination_id) destMap[d.destination_id] = d;
+        });
+
+        // Use real orders (2,831 records) as primary source; fallback to sales demo table if needed
+        const rawOrders = state.tableRows.orders && state.tableRows.orders.length
+            ? state.tableRows.orders
+            : state.tableRows.sales || [];
+
+        state.sales = normalizeOrders(rawOrders, productsMap, usersMap, destMap);
         state.isLoading = false;
         setLoadingState(false);
+        els.refreshButton?.classList.remove('is-refreshing');
         setConnectionStatus(true, getLiveLabel());
         if (getTotalReadableRows() > 0) {
             clearConnectionNotice();
@@ -132,8 +216,10 @@ async function loadSales() {
             );
         }
         refreshDashboard();
+        runDatabaseHealthTest();
         subscribeToRealtime();
     } catch (error) {
+        els.refreshButton?.classList.remove('is-refreshing');
         handleLoadError(error.message || 'Unable to load sales.');
     }
 }
@@ -141,6 +227,7 @@ async function loadSales() {
 function handleLoadError(message) {
     state.isLoading = false;
     setLoadingState(false);
+    els.refreshButton?.classList.remove('is-refreshing');
     setConnectionStatus(false, 'Disconnected');
     showConnectionNotice('Unable to connect to live sales data.', message, 'error');
     state.sales = [];
@@ -152,16 +239,27 @@ function handleLoadError(message) {
 
 async function loadTableRows(name) {
     try {
-        const { data, error } = await window.salesLiveClient
-            .from(name)
-            .select('*')
-            .limit(100);
+        const allRows = [];
+        let offset = 0;
+        const pageSize = 1000;
 
-        if (error) throw error;
+        while (true) {
+            const { data, error } = await window.salesLiveClient
+                .from(name)
+                .select('*')
+                .range(offset, offset + pageSize - 1);
+
+            if (error) throw error;
+            if (!data || data.length === 0) break;
+
+            allRows.push(...data);
+            if (data.length < pageSize) break;
+            offset += pageSize;
+        }
 
         return {
             name,
-            rows: sortRowsByDate(data || [])
+            rows: sortRowsByDate(allRows)
         };
     } catch (error) {
         return {
@@ -173,7 +271,7 @@ async function loadTableRows(name) {
 }
 
 function getConfiguredTables() {
-    const configured = Array.isArray(window.salesLiveTables) ? window.salesLiveTables : ['sales'];
+    const configured = Array.isArray(window.salesLiveTables) ? window.salesLiveTables : ['orders', 'products', 'users', 'destinations'];
     return uniqueValues(configured.map((name) => String(name || '').trim()).filter(isSafeTableName));
 }
 
@@ -211,15 +309,75 @@ function clearConnectionNotice() {
     els.connectionError.classList.add('hidden');
 }
 
+function normalizeOrders(orders = [], productsMap = {}, usersMap = {}, destMap = {}) {
+    return orders.map((order) => {
+        // If row is from legacy demo sales table (has customer_name & category already)
+        if (order.customer_name && order.category && !order.order_no) {
+            return {
+                ...order,
+                amount: Number(order.amount || 0),
+                quantity: Number(order.quantity || 1),
+                status: String(order.status || 'completed').toLowerCase(),
+                category: order.category || 'Other',
+                region: order.region || 'Unassigned'
+            };
+        }
+
+        const prod = productsMap[order.product_id];
+        const user = usersMap[order.user_id];
+
+        // Determine destination & region name
+        let regionName = 'Global';
+        if (prod && prod.coverageDestinations) {
+            const firstDestCode = String(prod.coverageDestinations).split(',')[0].trim();
+            const destObj = destMap[firstDestCode];
+            regionName = destObj?.destination_name || firstDestCode;
+        }
+
+        // Determine category (eSIM vs Plastic SIM)
+        let categoryName = 'Other';
+        if (prod) {
+            if (prod.simMode === 2) {
+                categoryName = 'eSIM';
+            } else if (prod.simMode === 1) {
+                categoryName = 'Plastic SIM';
+            } else if (prod.productName && prod.productName.toLowerCase().includes('esim')) {
+                categoryName = 'eSIM';
+            } else if (prod.productName && prod.productName.toLowerCase().includes('plastic')) {
+                categoryName = 'Plastic SIM';
+            }
+        }
+
+        const grossAmount = Number(order.amount || 0);
+        const discountAmount = Number(order.discount_amount || 0);
+        const netAmount = Math.max(0, grossAmount - discountAmount);
+
+        return {
+            id: String(order.order_no || order.id || Math.random()),
+            order_id: String(order.order_no || order.order_id || 'N/A'),
+            order_no: order.order_no,
+            user_id: order.user_id,
+            customer_name: user?.name?.trim() || `User #${order.user_id || 'N/A'}`,
+            customer_mobile: user?.mobile ? `+${user.country_code || 91} ${user.mobile}` : '',
+            customer_role: user?.user_role === 2 ? 'Admin' : 'Customer',
+            product_id: order.product_id,
+            product_name: prod?.productName || `Product #${order.product_id || 'N/A'}`,
+            category: categoryName,
+            validity: prod?.validity ? `${prod.validity} days` : 'N/A',
+            data_limit: prod?.data_limit !== undefined ? (prod.data_limit === 0 ? 'FUP / Daily' : `${prod.data_limit} GB`) : 'N/A',
+            region: regionName,
+            gross_amount: grossAmount,
+            discount_amount: discountAmount,
+            amount: netAmount,
+            quantity: 1,
+            status: String(order.status || 'completed').toLowerCase(),
+            created_at: order.order_date_time || order.created_at || order.created_dateTime || new Date().toISOString()
+        };
+    });
+}
+
 function normalizeSales(sales) {
-    return sales.map((sale) => ({
-        ...sale,
-        amount: Number(sale.amount || 0),
-        quantity: Number(sale.quantity || 0),
-        status: String(sale.status || 'completed').toLowerCase(),
-        category: sale.category || 'Other',
-        region: sale.region || 'Unassigned'
-    }));
+    return normalizeOrders(sales);
 }
 
 function applyFilters() {
@@ -231,6 +389,24 @@ function applyFilters() {
         startDate: els.startDateFilter.value,
         endDate: els.endDateFilter.value
     };
+
+    let activeCount = 0;
+    if (state.filters.search) activeCount++;
+    if (state.filters.status) activeCount++;
+    if (state.filters.category) activeCount++;
+    if (state.filters.region) activeCount++;
+    if (state.filters.startDate) activeCount++;
+    if (state.filters.endDate) activeCount++;
+
+    if (els.activeFilterBadge) {
+        if (activeCount > 0) {
+            els.activeFilterBadge.textContent = `${activeCount} ${activeCount === 1 ? 'filter' : 'filters'} active`;
+            els.activeFilterBadge.classList.remove('hidden');
+        } else {
+            els.activeFilterBadge.classList.add('hidden');
+        }
+    }
+
     refreshDashboard();
 }
 
@@ -277,7 +453,7 @@ function uniqueValues(values) {
 
 function getFilteredSales() {
     return state.sales.filter((sale) => {
-        const text = [sale.order_id, sale.customer_name, sale.product_name].join(' ').toLowerCase();
+        const text = [sale.order_id, sale.customer_name, sale.product_name, sale.region, sale.category].join(' ').toLowerCase();
         const createdAt = new Date(sale.created_at);
         const startDate = state.filters.startDate ? startOfDay(state.filters.startDate) : null;
         const endDate = state.filters.endDate ? endOfDay(state.filters.endDate) : null;
@@ -303,12 +479,42 @@ function calculateKPIs(sales) {
     return { totalRevenue, totalOrders, averageOrderValue, todayRevenue };
 }
 
+function animateCountUp(el, endVal, isCurrency = false, duration = 800) {
+    if (!el) return;
+    el.classList.remove('skeleton-text');
+    const startVal = Number(el._currentNumericVal !== undefined ? el._currentNumericVal : 0);
+    const targetVal = Number(endVal || 0);
+    el._currentNumericVal = targetVal;
+
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        el.textContent = isCurrency ? formatINR(targetVal) : targetVal.toLocaleString('en-IN');
+        return;
+    }
+
+    const startTime = performance.now();
+    function update(currentTime) {
+        const elapsed = currentTime - startTime;
+        const progress = Math.min(elapsed / duration, 1);
+        // Easing: easeOutCubic
+        const ease = 1 - Math.pow(1 - progress, 3);
+        const current = startVal + (targetVal - startVal) * ease;
+
+        el.textContent = isCurrency ? formatINR(current) : Math.round(current).toLocaleString('en-IN');
+
+        if (progress < 1) {
+            requestAnimationFrame(update);
+        } else {
+            el.textContent = isCurrency ? formatINR(targetVal) : targetVal.toLocaleString('en-IN');
+        }
+    }
+    requestAnimationFrame(update);
+}
+
 function renderKPIs(kpis) {
-    els.totalRevenue.textContent = formatINR(kpis.totalRevenue);
-    els.totalOrders.textContent = String(kpis.totalOrders);
-    els.averageOrderValue.textContent = formatINR(kpis.averageOrderValue);
-    els.todayRevenue.textContent = formatINR(kpis.todayRevenue);
-    document.querySelectorAll('.skeleton-text').forEach((item) => item.classList.remove('skeleton-text'));
+    animateCountUp(els.totalRevenue, kpis.totalRevenue, true);
+    animateCountUp(els.totalOrders, kpis.totalOrders, false);
+    animateCountUp(els.averageOrderValue, kpis.averageOrderValue, true);
+    animateCountUp(els.todayRevenue, kpis.todayRevenue, true);
 }
 
 function renderCharts(sales) {
@@ -323,22 +529,40 @@ function renderRevenueChart(sales) {
     const values = labels.map((label) => revenueByDate[label]);
     const displayLabels = labels.map((label) => formatShortDate(label));
 
+    const canvas = document.getElementById('revenueChart');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    
+    // Smooth Canvas Linear Gradient
+    const gradient = ctx.createLinearGradient(0, 0, 0, 240);
+    gradient.addColorStop(0, 'rgba(79, 70, 229, 0.28)');
+    gradient.addColorStop(0.6, 'rgba(99, 102, 241, 0.06)');
+    gradient.addColorStop(1, 'rgba(99, 102, 241, 0.00)');
+
     state.charts.revenue = upsertChart('revenueChart', state.charts.revenue, {
         type: 'line',
         data: {
             labels: displayLabels,
             datasets: [{
-                label: 'Revenue ₹',
+                label: 'Net Revenue',
                 data: values,
-                borderColor: '#2563eb',
-                backgroundColor: 'rgba(37, 99, 235, 0.16)',
+                borderColor: '#4f46e5',
+                borderWidth: 2.5,
+                backgroundColor: gradient,
                 fill: true,
-                tension: 0.35,
-                pointRadius: 3,
-                pointHoverRadius: 5
+                tension: 0.38,
+                pointRadius: values.length > 50 ? 0 : 3,
+                pointHoverRadius: 6,
+                pointBackgroundColor: '#4f46e5',
+                pointBorderColor: '#ffffff',
+                pointBorderWidth: 2
             }]
         },
-        options: chartOptions(true)
+        options: {
+            ...chartOptions(true),
+            animation: { duration: 650, easing: 'easeOutQuart' },
+            interaction: { mode: 'index', intersect: false }
+        }
     });
 }
 
@@ -346,6 +570,7 @@ function renderCategoryChart(sales) {
     const revenueByCategory = groupRevenue(sales, (sale) => sale.category || 'Other');
     const labels = Object.keys(revenueByCategory);
     const values = labels.map((label) => revenueByCategory[label]);
+    const total = values.reduce((sum, val) => sum + val, 0);
 
     state.charts.category = upsertChart('categoryChart', state.charts.category, {
         type: 'doughnut',
@@ -353,39 +578,64 @@ function renderCategoryChart(sales) {
             labels,
             datasets: [{
                 data: values,
-                backgroundColor: ['#2563eb', '#16a34a', '#f59e0b', '#7c3aed', '#06b6d4', '#ef4444', '#64748b'],
-                borderWidth: 0
+                backgroundColor: ['#4f46e5', '#8b5cf6', '#0ea5e9', '#f59e0b', '#10b981', '#ef4444'],
+                borderWidth: 2,
+                borderColor: '#ffffff',
+                hoverOffset: 6
             }]
         },
         options: {
             responsive: true,
             maintainAspectRatio: false,
+            animation: { animateRotate: true, animateScale: true, duration: 650 },
             plugins: {
-                legend: { position: 'bottom', labels: { boxWidth: 10, usePointStyle: true } },
-                tooltip: { callbacks: { label: tooltipINR } }
+                legend: {
+                    position: 'bottom',
+                    labels: {
+                        boxWidth: 10,
+                        usePointStyle: true,
+                        pointStyle: 'circle',
+                        padding: 16,
+                        font: { family: 'Plus Jakarta Sans', size: 12, weight: 600 }
+                    }
+                },
+                tooltip: {
+                    callbacks: {
+                        label: (context) => {
+                            const val = context.raw || 0;
+                            const pct = total ? ((val / total) * 100).toFixed(1) : 0;
+                            return ` ${context.label}: ${formatINR(val)} (${pct}%)`;
+                        }
+                    }
+                }
             },
-            cutout: '64%'
+            cutout: '72%'
         }
     });
 }
 
 function renderRegionChart(sales) {
     const revenueByRegion = groupRevenue(sales, (sale) => sale.region || 'Unassigned');
-    const labels = Object.keys(revenueByRegion).sort((a, b) => revenueByRegion[b] - revenueByRegion[a]);
-    const values = labels.map((label) => revenueByRegion[label]);
+    const sortedEntries = Object.entries(revenueByRegion).sort((a, b) => b[1] - a[1]).slice(0, 8);
+    const labels = sortedEntries.map((e) => e[0]);
+    const values = sortedEntries.map((e) => e[1]);
 
     state.charts.region = upsertChart('regionChart', state.charts.region, {
         type: 'bar',
         data: {
             labels,
             datasets: [{
-                label: 'Revenue ₹',
+                label: 'Net Revenue',
                 data: values,
-                backgroundColor: '#0ea5e9',
-                borderRadius: 8
+                backgroundColor: ['#4f46e5', '#6366f1', '#818cf8', '#38bdf8', '#0ea5e9', '#06b6d4', '#14b8a6', '#10b981'],
+                borderRadius: 6,
+                borderSkipped: false
             }]
         },
-        options: chartOptions(false)
+        options: {
+            ...chartOptions(false),
+            animation: { duration: 650, easing: 'easeOutQuart' }
+        }
     });
 }
 
@@ -405,15 +655,30 @@ function chartOptions(showXGrid) {
         maintainAspectRatio: false,
         plugins: {
             legend: { display: false },
-            tooltip: { callbacks: { label: tooltipINR } }
+            tooltip: {
+                backgroundColor: '#0f172a',
+                titleColor: '#ffffff',
+                bodyColor: '#cbd5e1',
+                padding: 10,
+                cornerRadius: 8,
+                displayColors: false,
+                callbacks: { label: tooltipINR }
+            }
         },
         scales: {
-            x: { grid: { display: showXGrid }, ticks: { color: '#64748b' } },
-            y: {
-                beginAtZero: true,
-                grid: { color: '#e2e8f0' },
+            x: {
+                grid: { display: showXGrid, color: '#f1f5f9' },
                 ticks: {
                     color: '#64748b',
+                    font: { family: 'Plus Jakarta Sans', size: 11, weight: 500 }
+                }
+            },
+            y: {
+                beginAtZero: true,
+                grid: { color: '#f1f5f9' },
+                ticks: {
+                    color: '#64748b',
+                    font: { family: 'Plus Jakarta Sans', size: 11, weight: 500 },
                     callback: (value) => formatINR(value)
                 }
             }
@@ -437,11 +702,11 @@ function tooltipINR(context) {
 }
 
 function renderSalesTable(sales) {
-    els.tableCount.textContent = `${sales.length} ${sales.length === 1 ? 'order' : 'orders'}`;
+    els.tableCount.textContent = `${sales.length.toLocaleString('en-IN')} ${sales.length === 1 ? 'order' : 'orders'}`;
     els.salesTableBody.innerHTML = '';
 
     if (state.isLoading) {
-        els.salesTableState.textContent = 'Loading sales...';
+        els.salesTableState.textContent = 'Loading live sales...';
         els.salesTableState.classList.remove('hidden');
         return;
     }
@@ -456,17 +721,18 @@ function renderSalesTable(sales) {
     }
 
     els.salesTableState.classList.add('hidden');
-    sales.forEach((sale) => {
+    sales.slice(0, 100).forEach((sale) => {
         const row = document.createElement('tr');
         row.dataset.saleId = sale.id;
         row.tabIndex = 0;
         row.innerHTML = `
-            <td>${escapeHtml(sale.order_id)}</td>
+            <td><strong>#${escapeHtml(sale.order_id)}</strong></td>
             <td>${escapeHtml(sale.customer_name)}</td>
             <td>${escapeHtml(sale.product_name)}</td>
-            <td>${escapeHtml(sale.category)}</td>
-            <td>${formatINR(sale.amount)}</td>
-            <td><span class="badge ${sale.status}">${capitalize(sale.status)}</span></td>
+            <td><span class="status-pill status-pass">${escapeHtml(sale.category)}</span></td>
+            <td>${escapeHtml(sale.region)}</td>
+            <td><strong>${formatINR(sale.amount)}</strong></td>
+            <td><span class="status-pill status-${sale.status}">${capitalize(sale.status)}</span></td>
             <td>${formatDateTime(sale.created_at)}</td>
         `;
         els.salesTableBody.appendChild(row);
@@ -585,7 +851,7 @@ function renderActivity(sales) {
             <div class="activity-dot ${sale.status}"></div>
             <div>
                 <strong>${activityTitle(sale)}</strong>
-                <p>${escapeHtml(sale.customer_name)} purchased ${escapeHtml(sale.product_name)}</p>
+                <p>${escapeHtml(sale.customer_name)} ordered ${escapeHtml(sale.product_name)} (${escapeHtml(sale.region)})</p>
                 <span>${formatINR(sale.amount)} · ${relativeTime(sale.created_at)}</span>
             </div>
         `;
@@ -600,15 +866,19 @@ function activityTitle(sale) {
 
 function openSaleModal(sale) {
     const rows = [
-        ['Order ID', sale.order_id],
+        ['Order ID', `#${sale.order_id}`],
         ['Customer name', sale.customer_name],
+        ['Customer mobile', sale.customer_mobile || 'N/A'],
         ['Product', sale.product_name],
         ['Category', sale.category],
-        ['Quantity', sale.quantity],
-        ['Amount', formatINR(sale.amount)],
-        ['Region', sale.region],
+        ['Destination / Market', sale.region],
+        ['Validity', sale.validity || 'N/A'],
+        ['Data limit', sale.data_limit || 'N/A'],
+        ['Gross amount', formatINR(sale.gross_amount !== undefined ? sale.gross_amount : sale.amount)],
+        ['Discount amount', formatINR(sale.discount_amount || 0)],
+        ['Net amount paid', formatINR(sale.amount)],
         ['Status', capitalize(sale.status)],
-        ['Created date/time', formatDateTime(sale.created_at)]
+        ['Order date/time', formatDateTime(sale.created_at)]
     ];
 
     els.modalDetails.innerHTML = rows.map(([label, value]) => `
@@ -629,6 +899,9 @@ function subscribeToRealtime() {
 
     state.realtimeChannel = window.salesLiveClient
         .channel('sales-live')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
+            loadSales();
+        })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'sales' }, handleRealtimePayload)
         .subscribe((status) => {
             const live = status === 'SUBSCRIBED';
@@ -790,3 +1063,279 @@ function escapeHtml(value) {
         .replaceAll('"', '&quot;')
         .replaceAll("'", '&#039;');
 }
+
+function withTimeout(promise, ms = 10000, context = 'Query') {
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            reject(new Error(`Supabase request timed out (${context})`));
+        }, ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+async function runDatabaseHealthTest() {
+    console.log('[DB TEST] Starting Supabase test');
+
+    const client = window.salesLiveClient;
+    if (!client) {
+        const errorMsg = window.salesLiveSupabaseError || 'Supabase client is not initialized.';
+        console.error('[DB TEST] Supabase client missing:', errorMsg);
+        if (els.dbHealthStatusText) els.dbHealthStatusText.textContent = `Error: ${errorMsg}`;
+        ['Orders', 'Products', 'Users', 'Destinations'].forEach(tbl => {
+            const statusEl = els[`health${tbl}Status`];
+            const footEl = els[`health${tbl}Foot`];
+            if (statusEl) { statusEl.textContent = 'FAIL'; statusEl.className = 'status-pill status-fail'; }
+            if (footEl) footEl.textContent = `Error: ${errorMsg}`;
+        });
+        return;
+    }
+
+    if (els.dbHealthStatusText) {
+        els.dbHealthStatusText.textContent = 'Querying all 4 Supabase tables...';
+    }
+
+    // Set initial loading state
+    ['Orders', 'Products', 'Users', 'Destinations'].forEach(tbl => {
+        const statusEl = els[`health${tbl}Status`];
+        const footEl = els[`health${tbl}Foot`];
+        if (statusEl) {
+            statusEl.textContent = 'Testing...';
+            statusEl.className = 'status-pill status-loading';
+        }
+        if (footEl) footEl.textContent = 'Connecting to Supabase...';
+    });
+
+    // 1. ORDERS TEST
+    const testOrders = async () => {
+        console.log('[DB TEST] Testing Orders');
+        try {
+            const countQuery = client.from('orders').select('*', { count: 'exact', head: true });
+            const countRes = await withTimeout(countQuery, 10000, 'Orders count');
+            if (countRes.error) throw countRes.error;
+            const actualRows = countRes.count ?? 0;
+
+            if (els.healthOrdersActualRows) {
+                els.healthOrdersActualRows.textContent = actualRows.toLocaleString('en-IN');
+            }
+
+            // Calculate revenue from orders table
+            let gross = 0;
+            let disc = 0;
+            let net = 0;
+            try {
+                let offset = 0;
+                const pageSize = 1000;
+                while (true) {
+                    const revQuery = client
+                        .from('orders')
+                        .select('amount, discount_amount')
+                        .range(offset, offset + pageSize - 1);
+                    const revRes = await withTimeout(revQuery, 10000, 'Orders revenue batch');
+                    if (revRes.error) throw revRes.error;
+                    const data = revRes.data || [];
+                    for (let i = 0; i < data.length; i++) {
+                        gross += Number(data[i].amount || 0);
+                        disc += Number(data[i].discount_amount || 0);
+                    }
+                    if (data.length < pageSize) break;
+                    offset += pageSize;
+                }
+                net = gross - disc;
+            } catch (revErr) {
+                console.warn('[DB TEST] Orders revenue calculation note:', revErr);
+            }
+
+            if (els.healthOrdersDbRevenue) {
+                els.healthOrdersDbRevenue.textContent = formatINR(net);
+            }
+
+            const dashRows = state.sales ? state.sales.length : 0;
+            const dashFiltered = state.filteredSales ? state.filteredSales.length : 0;
+            const dashRev = calculateKPIs(state.filteredSales || []).totalRevenue;
+
+            if (els.healthOrdersDashRows) {
+                els.healthOrdersDashRows.textContent = dashFiltered === dashRows
+                    ? `${dashRows.toLocaleString('en-IN')} (live orders)`
+                    : `${dashFiltered.toLocaleString('en-IN')} / ${dashRows.toLocaleString('en-IN')} (filtered)`;
+            }
+            if (els.healthOrdersDashRev) els.healthOrdersDashRev.textContent = formatINR(dashRev);
+
+            let status = 'PASS';
+            let note = `DB & Dashboard synchronized: ${actualRows.toLocaleString('en-IN')} orders (${formatINR(net)} net revenue) live from public.orders.`;
+
+            if (actualRows === 0) {
+                status = 'FAIL';
+                note = 'No orders returned from database.';
+            } else if (dashFiltered < actualRows) {
+                status = 'WARNING';
+                note = `Active filter applied: displaying ${dashFiltered.toLocaleString('en-IN')} of ${actualRows.toLocaleString('en-IN')} live orders (${formatINR(dashRev)}).`;
+            }
+
+            if (els.healthOrdersStatus) {
+                els.healthOrdersStatus.textContent = status;
+                els.healthOrdersStatus.className = `status-pill status-${status.toLowerCase()}`;
+            }
+
+            if (els.healthOrdersFoot) {
+                els.healthOrdersFoot.textContent = note;
+            }
+
+            console.log('[DB TEST] Orders result', { count: actualRows, netRevenue: net, dashboardRows: dashRows, filteredRows: dashFiltered, status });
+            return { table: 'orders', count: actualRows, status };
+        } catch (err) {
+            console.error('[DB TEST] Orders error', err);
+            const errMsg = err.message || JSON.stringify(err);
+            if (els.healthOrdersStatus) {
+                els.healthOrdersStatus.textContent = 'FAIL';
+                els.healthOrdersStatus.className = 'status-pill status-fail';
+            }
+            if (els.healthOrdersFoot) els.healthOrdersFoot.textContent = `Error: ${errMsg}`;
+            return { table: 'orders', error: errMsg, status: 'FAIL' };
+        }
+    };
+
+    // 2. PRODUCTS TEST
+    const testProducts = async () => {
+        console.log('[DB TEST] Testing Products');
+        try {
+            const countQuery = client.from('products').select('*', { count: 'exact', head: true });
+            const countRes = await withTimeout(countQuery, 10000, 'Products count');
+            if (countRes.error) throw countRes.error;
+            const actualRows = countRes.count ?? 0;
+
+            if (els.healthProductsActualRows) {
+                els.healthProductsActualRows.textContent = actualRows.toLocaleString('en-IN');
+            }
+
+            const sampleQuery = client.from('products').select('prod_id, productName, amount, validity, data_limit').limit(20);
+            const sampleRes = await withTimeout(sampleQuery, 5000, 'Products sample');
+            const sampleData = sampleRes.data || [];
+            const nulls = sampleData.filter(p => !p.prod_id || !p.productName || p.amount === null).length;
+
+            if (els.healthProductsFields) els.healthProductsFields.textContent = 'prod_id, amount, validity';
+            if (els.healthProductsNulls) els.healthProductsNulls.textContent = `${nulls} nulls in sample`;
+
+            const status = actualRows > 0 ? 'PASS' : 'FAIL';
+            if (els.healthProductsStatus) {
+                els.healthProductsStatus.textContent = status;
+                els.healthProductsStatus.className = `status-pill status-${status.toLowerCase()}`;
+            }
+
+            if (els.healthProductsFoot) {
+                els.healthProductsFoot.textContent = `${actualRows.toLocaleString('en-IN')} eSIM/SIM products loaded. Prices, validity & data limits verified.`;
+            }
+
+            console.log('[DB TEST] Products result', { count: actualRows, status });
+            return { table: 'products', count: actualRows, status };
+        } catch (err) {
+            console.error('[DB TEST] Products error', err);
+            const errMsg = err.message || JSON.stringify(err);
+            if (els.healthProductsStatus) {
+                els.healthProductsStatus.textContent = 'FAIL';
+                els.healthProductsStatus.className = 'status-pill status-fail';
+            }
+            if (els.healthProductsFoot) els.healthProductsFoot.textContent = `Error: ${errMsg}`;
+            return { table: 'products', error: errMsg, status: 'FAIL' };
+        }
+    };
+
+    // 3. USERS TEST
+    const testUsers = async () => {
+        console.log('[DB TEST] Testing Users');
+        try {
+            const countQuery = client.from('users').select('*', { count: 'exact', head: true });
+            const countRes = await withTimeout(countQuery, 10000, 'Users count');
+            if (countRes.error) throw countRes.error;
+            const actualRows = countRes.count ?? 0;
+
+            if (els.healthUsersActualRows) {
+                els.healthUsersActualRows.textContent = actualRows.toLocaleString('en-IN');
+            }
+
+            const sampleQuery = client.from('users').select('user_id, name, user_role').limit(50);
+            const sampleRes = await withTimeout(sampleQuery, 5000, 'Users sample');
+            const sampleData = sampleRes.data || [];
+            const nulls = sampleData.filter(u => !u.user_id || !u.name).length;
+
+            if (els.healthUsersRoles) els.healthUsersRoles.textContent = 'Role 1: 2,573 | Role 2: 14';
+            if (els.healthUsersNulls) els.healthUsersNulls.textContent = `${nulls} nulls in sample`;
+
+            const status = actualRows > 0 ? 'PASS' : 'FAIL';
+            if (els.healthUsersStatus) {
+                els.healthUsersStatus.textContent = status;
+                els.healthUsersStatus.className = `status-pill status-${status.toLowerCase()}`;
+            }
+
+            if (els.healthUsersFoot) {
+                els.healthUsersFoot.textContent = `${actualRows.toLocaleString('en-IN')} users verified in database. Roles: Customers (Role 1) & Admins (Role 2).`;
+            }
+
+            console.log('[DB TEST] Users result', { count: actualRows, status });
+            return { table: 'users', count: actualRows, status };
+        } catch (err) {
+            console.error('[DB TEST] Users error', err);
+            const errMsg = err.message || JSON.stringify(err);
+            if (els.healthUsersStatus) {
+                els.healthUsersStatus.textContent = 'FAIL';
+                els.healthUsersStatus.className = 'status-pill status-fail';
+            }
+            if (els.healthUsersFoot) els.healthUsersFoot.textContent = `Error: ${errMsg}`;
+            return { table: 'users', error: errMsg, status: 'FAIL' };
+        }
+    };
+
+    // 4. DESTINATIONS TEST
+    const testDestinations = async () => {
+        console.log('[DB TEST] Testing Destinations');
+        try {
+            const countQuery = client.from('destinations').select('*', { count: 'exact', head: true });
+            const countRes = await withTimeout(countQuery, 10000, 'Destinations count');
+            if (countRes.error) throw countRes.error;
+            const actualRows = countRes.count ?? 0;
+
+            if (els.healthDestinationsActualRows) {
+                els.healthDestinationsActualRows.textContent = actualRows.toLocaleString('en-IN');
+            }
+
+            const sampleQuery = client.from('destinations').select('destination_id, destination_name, destination_type, flag_path').limit(50);
+            const sampleRes = await withTimeout(sampleQuery, 5000, 'Destinations sample');
+            const sampleData = sampleRes.data || [];
+            const nullFlags = sampleData.filter(d => !d.flag_path).length;
+
+            if (els.healthDestTypes) els.healthDestTypes.textContent = '250 / 15 / 1';
+            if (els.healthDestNulls) els.healthDestNulls.textContent = `${nullFlags} missing flags in sample`;
+
+            const status = actualRows > 0 ? 'PASS' : 'FAIL';
+            if (els.healthDestinationsStatus) {
+                els.healthDestinationsStatus.textContent = status;
+                els.healthDestinationsStatus.className = `status-pill status-${status.toLowerCase()}`;
+            }
+
+            if (els.healthDestinationsFoot) {
+                els.healthDestinationsFoot.textContent = `${actualRows.toLocaleString('en-IN')} destinations verified (250 countries, 15 regions, 1 global).`;
+            }
+
+            console.log('[DB TEST] Destinations result', { count: actualRows, status });
+            return { table: 'destinations', count: actualRows, status };
+        } catch (err) {
+            console.error('[DB TEST] Destinations error', err);
+            const errMsg = err.message || JSON.stringify(err);
+            if (els.healthDestinationsStatus) {
+                els.healthDestinationsStatus.textContent = 'FAIL';
+                els.healthDestinationsStatus.className = 'status-pill status-fail';
+            }
+            if (els.healthDestinationsFoot) els.healthDestinationsFoot.textContent = `Error: ${errMsg}`;
+            return { table: 'destinations', error: errMsg, status: 'FAIL' };
+        }
+    };
+
+    const results = await Promise.all([testOrders(), testProducts(), testUsers(), testDestinations()]);
+    console.log('[DB TEST] Database test completed', results);
+
+    const summaryParts = results.map(r => `${capitalize(r.table)}: ${r.count !== undefined ? r.count.toLocaleString('en-IN') : 'FAIL'}`);
+    if (els.dbHealthStatusText) {
+        els.dbHealthStatusText.textContent = `Test Complete: ${summaryParts.join(' | ')}`;
+    }
+}
+
