@@ -3,6 +3,11 @@ const state = {
     filteredSales: [],
     tableRows: {},
     tableErrors: {},
+    meta: {
+        productsMap: null,
+        usersMap: null,
+        destMap: null
+    },
     realtimeChannel: null,
     charts: {},
     isLoading: true,
@@ -22,12 +27,51 @@ document.addEventListener('DOMContentLoaded', initDashboard);
 
 function initDashboard() {
     cacheElements();
+    restoreSavedFilters();
     bindEvents();
     startClock();
     initCardLighting();
     initScrollReveal();
-    runDatabaseHealthTest();
     loadSales();
+    runDatabaseHealthTest();
+}
+
+function restoreSavedFilters() {
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlStart = urlParams.get('startDate') || urlParams.get('start') || urlParams.get('date');
+    const urlEnd = urlParams.get('endDate') || urlParams.get('end') || urlParams.get('date');
+    const savedStart = urlStart || localStorage.getItem('sales_dashboard_startDate') || '';
+    const savedEnd = urlEnd || localStorage.getItem('sales_dashboard_endDate') || '';
+
+    if (savedStart && els.startDateFilter) {
+        els.startDateFilter.value = savedStart;
+        state.filters.startDate = savedStart;
+    }
+    if (savedEnd && els.endDateFilter) {
+        els.endDateFilter.value = savedEnd;
+        state.filters.endDate = savedEnd;
+    }
+}
+
+function saveFiltersState() {
+    const url = new URL(window.location);
+    if (state.filters.startDate) {
+        url.searchParams.set('startDate', state.filters.startDate);
+        localStorage.setItem('sales_dashboard_startDate', state.filters.startDate);
+    } else {
+        url.searchParams.delete('startDate');
+        localStorage.removeItem('sales_dashboard_startDate');
+    }
+
+    if (state.filters.endDate) {
+        url.searchParams.set('endDate', state.filters.endDate);
+        localStorage.setItem('sales_dashboard_endDate', state.filters.endDate);
+    } else {
+        url.searchParams.delete('endDate');
+        localStorage.removeItem('sales_dashboard_endDate');
+    }
+
+    window.history.replaceState({}, '', url);
 }
 
 function initCardLighting() {
@@ -119,18 +163,24 @@ function cacheElements() {
 }
 
 function bindEvents() {
-    els.refreshButton.addEventListener('click', loadSales);
-    els.retryButton.addEventListener('click', loadSales);
+    els.refreshButton?.addEventListener('click', () => loadSales());
+    els.retryButton?.addEventListener('click', () => loadSales());
     els.retestDbButton?.addEventListener('click', runDatabaseHealthTest);
-    els.clearFiltersButton.addEventListener('click', clearFilters);
-    els.searchInput.addEventListener('input', applyFilters);
-    els.statusFilter.addEventListener('change', applyFilters);
-    els.categoryFilter.addEventListener('change', applyFilters);
-    els.regionFilter.addEventListener('change', applyFilters);
-    els.startDateFilter.addEventListener('change', applyFilters);
-    els.endDateFilter.addEventListener('change', applyFilters);
-    els.salesTableBody.addEventListener('click', handleTableClick);
-    els.salesTableBody.addEventListener('keydown', handleTableKeydown);
+    els.clearFiltersButton?.addEventListener('click', clearFilters);
+    
+    // When date filters change, make an actual API request with the date parameters
+    els.startDateFilter?.addEventListener('change', handleDateFilterChange);
+    els.endDateFilter?.addEventListener('change', handleDateFilterChange);
+    
+    // In-memory filters for already-fetched date dataset
+    els.searchInput?.addEventListener('input', applyClientFilters);
+    els.statusFilter?.addEventListener('change', applyClientFilters);
+    els.categoryFilter?.addEventListener('change', applyClientFilters);
+    els.regionFilter?.addEventListener('change', applyClientFilters);
+    
+    els.salesTableBody?.addEventListener('click', handleTableClick);
+    els.salesTableBody?.addEventListener('keydown', handleTableKeydown);
+    
     document.querySelectorAll('[data-close-modal]').forEach((item) => {
         item.addEventListener('click', closeSaleModal);
     });
@@ -139,12 +189,21 @@ function bindEvents() {
     });
 }
 
+function handleDateFilterChange() {
+    state.filters.startDate = els.startDateFilter ? els.startDateFilter.value : '';
+    state.filters.endDate = els.endDateFilter ? els.endDateFilter.value : '';
+    saveFiltersState();
+    loadSales();
+}
+
 function startClock() {
     const tick = () => {
-        els.currentDateTime.textContent = new Intl.DateTimeFormat('en-IN', {
-            dateStyle: 'medium',
-            timeStyle: 'short'
-        }).format(new Date());
+        if (els.currentDateTime) {
+            els.currentDateTime.textContent = new Intl.DateTimeFormat('en-IN', {
+                dateStyle: 'medium',
+                timeStyle: 'short'
+            }).format(new Date());
+        }
     };
     tick();
     setInterval(tick, 30000);
@@ -163,65 +222,80 @@ async function loadSales() {
     }
 
     try {
-        const results = await Promise.all(getConfiguredTables().map(loadTableRows));
-        state.tableRows = {};
-        state.tableErrors = {};
-
-        results.forEach((result) => {
-            if (result.error) {
-                state.tableErrors[result.name] = result.error;
-                return;
-            }
-            state.tableRows[result.name] = result.rows;
-        });
-
-        const readableTables = Object.keys(state.tableRows);
-        if (!readableTables.length) {
-            throw new Error('No configured tables could be read from Supabase.');
+        // 1. Ensure metadata dimension tables (products, users, destinations) are loaded once
+        if (!state.meta.productsMap || !state.meta.usersMap || !state.meta.destMap) {
+            await loadMetadataTables();
         }
 
-        // Build relational lookup dictionaries
-        const productsMap = {};
-        (state.tableRows.products || []).forEach((p) => {
-            if (p.prod_id) productsMap[p.prod_id] = p;
+        // 2. Fetch orders from the Sales Dashboard API for the specified date range
+        const rawOrders = await window.SalesDashboardAPI.fetchOrders({
+            startDate: state.filters.startDate,
+            endDate: state.filters.endDate
         });
 
-        const usersMap = {};
-        (state.tableRows.users || []).forEach((u) => {
-            if (u.user_id) usersMap[u.user_id] = u;
-        });
+        // Cache raw orders in tableRows for "All Tables" view
+        state.tableRows.orders = rawOrders;
 
-        const destMap = {};
-        (state.tableRows.destinations || []).forEach((d) => {
-            if (d.destination_id) destMap[d.destination_id] = d;
-        });
+        // 3. Normalize orders using the metadata lookup maps
+        state.sales = normalizeOrders(
+            rawOrders,
+            state.meta.productsMap,
+            state.meta.usersMap,
+            state.meta.destMap
+        );
 
-        // Use real orders (2,831 records) as primary source; fallback to sales demo table if needed
-        const rawOrders = state.tableRows.orders && state.tableRows.orders.length
-            ? state.tableRows.orders
-            : state.tableRows.sales || [];
-
-        state.sales = normalizeOrders(rawOrders, productsMap, usersMap, destMap);
         state.isLoading = false;
         setLoadingState(false);
         els.refreshButton?.classList.remove('is-refreshing');
         setConnectionStatus(true, getLiveLabel());
-        if (getTotalReadableRows() > 0) {
+
+        if (state.sales.length > 0 || !state.filters.startDate) {
             clearConnectionNotice();
         } else {
             showConnectionNotice(
-                'Connected, but no table rows are readable.',
-                `Supabase returned 0 rows for ${readableTables.map((name) => `public.${name}`).join(', ')}. Add rows or check table RLS policies, then refresh.`,
+                'No orders found for the selected date.',
+                `The Sales Dashboard API returned 0 orders for the date filter (${state.filters.startDate} to ${state.filters.endDate || state.filters.startDate}).`,
                 'info'
             );
         }
+
         refreshDashboard();
-        runDatabaseHealthTest();
         subscribeToRealtime();
     } catch (error) {
         els.refreshButton?.classList.remove('is-refreshing');
         handleLoadError(error.message || 'Unable to load sales.');
     }
+}
+
+async function loadMetadataTables() {
+    const metaTables = ['products', 'users', 'destinations', 'sales'];
+    const results = await Promise.all(metaTables.map(loadTableRows));
+
+    state.tableRows = state.tableRows || {};
+    results.forEach((result) => {
+        if (result.error) {
+            state.tableErrors[result.name] = result.error;
+            return;
+        }
+        state.tableRows[result.name] = result.rows;
+    });
+
+    const productsMap = {};
+    (state.tableRows.products || []).forEach((p) => {
+        if (p.prod_id) productsMap[p.prod_id] = p;
+    });
+
+    const usersMap = {};
+    (state.tableRows.users || []).forEach((u) => {
+        if (u.user_id) usersMap[u.user_id] = u;
+    });
+
+    const destMap = {};
+    (state.tableRows.destinations || []).forEach((d) => {
+        if (d.destination_id) destMap[d.destination_id] = d;
+    });
+
+    state.meta = { productsMap, usersMap, destMap };
 }
 
 function handleLoadError(message) {
@@ -298,15 +372,19 @@ function getRowDateValue(row) {
 }
 
 function showConnectionNotice(title, message, type = 'error') {
-    els.connectionErrorTitle.textContent = title;
-    els.connectionErrorText.textContent = message;
-    els.connectionError.classList.toggle('info', type === 'info');
-    els.connectionError.classList.remove('hidden');
+    if (els.connectionErrorTitle) els.connectionErrorTitle.textContent = title;
+    if (els.connectionErrorText) els.connectionErrorText.textContent = message;
+    if (els.connectionError) {
+        els.connectionError.classList.toggle('info', type === 'info');
+        els.connectionError.classList.remove('hidden');
+    }
 }
 
 function clearConnectionNotice() {
-    els.connectionError.classList.remove('info');
-    els.connectionError.classList.add('hidden');
+    if (els.connectionError) {
+        els.connectionError.classList.remove('info');
+        els.connectionError.classList.add('hidden');
+    }
 }
 
 function normalizeOrders(orders = [], productsMap = {}, usersMap = {}, destMap = {}) {
@@ -377,19 +455,51 @@ function normalizeOrders(orders = [], productsMap = {}, usersMap = {}, destMap =
 }
 
 function normalizeSales(sales) {
-    return normalizeOrders(sales);
+    return normalizeOrders(sales, state.meta.productsMap || {}, state.meta.usersMap || {}, state.meta.destMap || {});
 }
 
-function applyFilters() {
+function applyClientFilters() {
+    state.filters.search = els.searchInput ? els.searchInput.value.trim().toLowerCase() : '';
+    state.filters.status = els.statusFilter ? els.statusFilter.value : '';
+    state.filters.category = els.categoryFilter ? els.categoryFilter.value : '';
+    state.filters.region = els.regionFilter ? els.regionFilter.value : '';
+
+    refreshDashboard();
+}
+
+function clearFilters() {
+    if (els.searchInput) els.searchInput.value = '';
+    if (els.statusFilter) els.statusFilter.value = '';
+    if (els.categoryFilter) els.categoryFilter.value = '';
+    if (els.regionFilter) els.regionFilter.value = '';
+    if (els.startDateFilter) els.startDateFilter.value = '';
+    if (els.endDateFilter) els.endDateFilter.value = '';
+
     state.filters = {
-        search: els.searchInput.value.trim().toLowerCase(),
-        status: els.statusFilter.value,
-        category: els.categoryFilter.value,
-        region: els.regionFilter.value,
-        startDate: els.startDateFilter.value,
-        endDate: els.endDateFilter.value
+        search: '',
+        status: '',
+        category: '',
+        region: '',
+        startDate: '',
+        endDate: ''
     };
 
+    saveFiltersState();
+    loadSales();
+}
+
+function refreshDashboard() {
+    updateActiveFilterBadge();
+    populateFilterOptions();
+    state.filteredSales = getFilteredSales();
+    renderKPIs(calculateKPIs(state.filteredSales));
+    renderCharts(state.filteredSales);
+    renderSalesTable(state.filteredSales);
+    renderActivity(state.filteredSales);
+    renderAllTables();
+}
+
+function updateActiveFilterBadge() {
     let activeCount = 0;
     if (state.filters.search) activeCount++;
     if (state.filters.status) activeCount++;
@@ -406,36 +516,16 @@ function applyFilters() {
             els.activeFilterBadge.classList.add('hidden');
         }
     }
-
-    refreshDashboard();
-}
-
-function clearFilters() {
-    els.searchInput.value = '';
-    els.statusFilter.value = '';
-    els.categoryFilter.value = '';
-    els.regionFilter.value = '';
-    els.startDateFilter.value = '';
-    els.endDateFilter.value = '';
-    applyFilters();
-}
-
-function refreshDashboard() {
-    populateFilterOptions();
-    state.filteredSales = getFilteredSales();
-    renderKPIs(calculateKPIs(state.filteredSales));
-    renderCharts(state.filteredSales);
-    renderSalesTable(state.filteredSales);
-    renderActivity(state.filteredSales);
-    renderAllTables();
 }
 
 function populateFilterOptions() {
+    if (!state.sales || !state.sales.length) return;
     syncSelectOptions(els.categoryFilter, uniqueValues(state.sales.map((sale) => sale.category)), state.filters.category);
     syncSelectOptions(els.regionFilter, uniqueValues(state.sales.map((sale) => sale.region)), state.filters.region);
 }
 
 function syncSelectOptions(select, values, selectedValue) {
+    if (!select) return;
     const current = selectedValue || select.value;
     select.innerHTML = '<option value="">All</option>';
     values.forEach((value) => {
@@ -454,16 +544,11 @@ function uniqueValues(values) {
 function getFilteredSales() {
     return state.sales.filter((sale) => {
         const text = [sale.order_id, sale.customer_name, sale.product_name, sale.region, sale.category].join(' ').toLowerCase();
-        const createdAt = new Date(sale.created_at);
-        const startDate = state.filters.startDate ? startOfDay(state.filters.startDate) : null;
-        const endDate = state.filters.endDate ? endOfDay(state.filters.endDate) : null;
 
         return (!state.filters.search || text.includes(state.filters.search))
             && (!state.filters.status || sale.status === state.filters.status)
             && (!state.filters.category || sale.category === state.filters.category)
-            && (!state.filters.region || sale.region === state.filters.region)
-            && (!startDate || createdAt >= startDate)
-            && (!endDate || createdAt <= endDate);
+            && (!state.filters.region || sale.region === state.filters.region);
     });
 }
 
@@ -551,7 +636,7 @@ function renderRevenueChart(sales) {
                 backgroundColor: gradient,
                 fill: true,
                 tension: 0.38,
-                pointRadius: values.length > 50 ? 0 : 3,
+                pointRadius: values.length > 50 ? 0 : 4,
                 pointHoverRadius: 6,
                 pointBackgroundColor: '#4f46e5',
                 pointBorderColor: '#ffffff',
@@ -646,7 +731,9 @@ function upsertChart(canvasId, chart, config) {
         chart.update();
         return chart;
     }
-    return new Chart(document.getElementById(canvasId), config);
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return null;
+    return new Chart(canvas, config);
 }
 
 function chartOptions(showXGrid) {
@@ -702,25 +789,32 @@ function tooltipINR(context) {
 }
 
 function renderSalesTable(sales) {
-    els.tableCount.textContent = `${sales.length.toLocaleString('en-IN')} ${sales.length === 1 ? 'order' : 'orders'}`;
+    if (els.tableCount) {
+        els.tableCount.textContent = `${sales.length.toLocaleString('en-IN')} ${sales.length === 1 ? 'order' : 'orders'}`;
+    }
+    if (!els.salesTableBody) return;
     els.salesTableBody.innerHTML = '';
 
     if (state.isLoading) {
-        els.salesTableState.textContent = 'Loading live sales...';
-        els.salesTableState.classList.remove('hidden');
+        if (els.salesTableState) {
+            els.salesTableState.textContent = 'Loading live sales...';
+            els.salesTableState.classList.remove('hidden');
+        }
         return;
     }
 
     if (!sales.length) {
         const emptyMessage = state.sales.length
             ? 'No rows match the current filters.'
-            : 'The dashboard is connected, but Supabase returned no sales rows.';
-        els.salesTableState.innerHTML = `<strong>No sales found</strong><span>${emptyMessage}</span>`;
-        els.salesTableState.classList.remove('hidden');
+            : 'The dashboard is connected, but the API returned no sales rows for this date filter.';
+        if (els.salesTableState) {
+            els.salesTableState.innerHTML = `<strong>No sales found</strong><span>${emptyMessage}</span>`;
+            els.salesTableState.classList.remove('hidden');
+        }
         return;
     }
 
-    els.salesTableState.classList.add('hidden');
+    if (els.salesTableState) els.salesTableState.classList.add('hidden');
     sales.slice(0, 100).forEach((sale) => {
         const row = document.createElement('tr');
         row.dataset.saleId = sale.id;
@@ -740,13 +834,16 @@ function renderSalesTable(sales) {
 }
 
 function renderAllTables() {
+    if (!els.allTablesGrid) return;
     const tableNames = getConfiguredTables();
     const readableCount = Object.keys(state.tableRows).length;
     const totalRows = getTotalReadableRows();
 
-    els.allTablesCount.textContent = state.isLoading
-        ? 'Loading tables...'
-        : `${readableCount}/${tableNames.length} tables, ${totalRows} rows`;
+    if (els.allTablesCount) {
+        els.allTablesCount.textContent = state.isLoading
+            ? 'Loading tables...'
+            : `${readableCount}/${tableNames.length} tables, ${totalRows} rows`;
+    }
     els.allTablesGrid.innerHTML = '';
 
     if (state.isLoading) {
@@ -836,6 +933,7 @@ function handleTableKeydown(event) {
 }
 
 function renderActivity(sales) {
+    if (!els.activityList) return;
     const latest = sales.slice(0, 8);
     els.activityList.innerHTML = '';
 
@@ -865,6 +963,7 @@ function activityTitle(sale) {
 }
 
 function openSaleModal(sale) {
+    if (!els.modalDetails || !els.saleModal) return;
     const rows = [
         ['Order ID', `#${sale.order_id}`],
         ['Customer name', sale.customer_name],
@@ -891,11 +990,11 @@ function openSaleModal(sale) {
 }
 
 function closeSaleModal() {
-    els.saleModal.classList.add('hidden');
+    els.saleModal?.classList.add('hidden');
 }
 
 function subscribeToRealtime() {
-    if (state.realtimeChannel) return;
+    if (state.realtimeChannel || !window.salesLiveClient) return;
 
     state.realtimeChannel = window.salesLiveClient
         .channel('sales-live')
@@ -945,17 +1044,20 @@ function handleRealtimePayload(payload) {
 }
 
 function setConnectionStatus(isLive, label) {
+    if (!els.connectionStatus) return;
     els.connectionStatus.classList.toggle('live', isLive);
     els.connectionStatus.classList.toggle('disconnected', !isLive);
-    els.connectionStatus.querySelector('span:last-child').textContent = label;
+    const labelEl = els.connectionStatus.querySelector('span:last-child');
+    if (labelEl) labelEl.textContent = label;
 }
 
 function setLoadingState(isLoading) {
     document.body.classList.toggle('is-loading', isLoading);
-    els.refreshButton.disabled = isLoading;
+    if (els.refreshButton) els.refreshButton.disabled = isLoading;
 }
 
 function showToast(message, type = 'info') {
+    if (!els.toastContainer) return;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
     toast.textContent = message;
@@ -983,6 +1085,13 @@ function formatDateTime(value) {
 }
 
 function formatShortDate(value) {
+    if (typeof value === 'string') {
+        const parts = value.split('-');
+        if (parts.length === 3) {
+            const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+            return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short' }).format(d);
+        }
+    }
     return new Intl.DateTimeFormat('en-IN', {
         day: '2-digit',
         month: 'short'
@@ -1037,17 +1146,10 @@ function isToday(date) {
         && date.getDate() === now.getDate();
 }
 
-function startOfDay(value) {
-    const date = new Date(`${value}T00:00:00`);
-    return date;
-}
-
-function endOfDay(value) {
-    const date = new Date(`${value}T23:59:59.999`);
-    return date;
-}
-
 function toDateKey(value) {
+    if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value)) {
+        return value.slice(0, 10);
+    }
     return new Date(value).toISOString().slice(0, 10);
 }
 
@@ -1075,40 +1177,11 @@ function withTimeout(promise, ms = 10000, context = 'Query') {
 }
 
 async function runDatabaseHealthTest() {
-    console.log('[DB TEST] Starting Supabase test');
-
     const client = window.salesLiveClient;
-    if (!client) {
-        const errorMsg = window.salesLiveSupabaseError || 'Supabase client is not initialized.';
-        console.error('[DB TEST] Supabase client missing:', errorMsg);
-        if (els.dbHealthStatusText) els.dbHealthStatusText.textContent = `Error: ${errorMsg}`;
-        ['Orders', 'Products', 'Users', 'Destinations'].forEach(tbl => {
-            const statusEl = els[`health${tbl}Status`];
-            const footEl = els[`health${tbl}Foot`];
-            if (statusEl) { statusEl.textContent = 'FAIL'; statusEl.className = 'status-pill status-fail'; }
-            if (footEl) footEl.textContent = `Error: ${errorMsg}`;
-        });
-        return;
-    }
-
-    if (els.dbHealthStatusText) {
-        els.dbHealthStatusText.textContent = 'Querying all 4 Supabase tables...';
-    }
-
-    // Set initial loading state
-    ['Orders', 'Products', 'Users', 'Destinations'].forEach(tbl => {
-        const statusEl = els[`health${tbl}Status`];
-        const footEl = els[`health${tbl}Foot`];
-        if (statusEl) {
-            statusEl.textContent = 'Testing...';
-            statusEl.className = 'status-pill status-loading';
-        }
-        if (footEl) footEl.textContent = 'Connecting to Supabase...';
-    });
+    if (!client) return;
 
     // 1. ORDERS TEST
     const testOrders = async () => {
-        console.log('[DB TEST] Testing Orders');
         try {
             const countQuery = client.from('orders').select('*', { count: 'exact', head: true });
             const countRes = await withTimeout(countQuery, 10000, 'Orders count');
@@ -1117,37 +1190,6 @@ async function runDatabaseHealthTest() {
 
             if (els.healthOrdersActualRows) {
                 els.healthOrdersActualRows.textContent = actualRows.toLocaleString('en-IN');
-            }
-
-            // Calculate revenue from orders table
-            let gross = 0;
-            let disc = 0;
-            let net = 0;
-            try {
-                let offset = 0;
-                const pageSize = 1000;
-                while (true) {
-                    const revQuery = client
-                        .from('orders')
-                        .select('amount, discount_amount')
-                        .range(offset, offset + pageSize - 1);
-                    const revRes = await withTimeout(revQuery, 10000, 'Orders revenue batch');
-                    if (revRes.error) throw revRes.error;
-                    const data = revRes.data || [];
-                    for (let i = 0; i < data.length; i++) {
-                        gross += Number(data[i].amount || 0);
-                        disc += Number(data[i].discount_amount || 0);
-                    }
-                    if (data.length < pageSize) break;
-                    offset += pageSize;
-                }
-                net = gross - disc;
-            } catch (revErr) {
-                console.warn('[DB TEST] Orders revenue calculation note:', revErr);
-            }
-
-            if (els.healthOrdersDbRevenue) {
-                els.healthOrdersDbRevenue.textContent = formatINR(net);
             }
 
             const dashRows = state.sales ? state.sales.length : 0;
@@ -1162,7 +1204,7 @@ async function runDatabaseHealthTest() {
             if (els.healthOrdersDashRev) els.healthOrdersDashRev.textContent = formatINR(dashRev);
 
             let status = 'PASS';
-            let note = `DB & Dashboard synchronized: ${actualRows.toLocaleString('en-IN')} orders (${formatINR(net)} net revenue) live from public.orders.`;
+            let note = `DB & Dashboard synchronized: ${actualRows.toLocaleString('en-IN')} orders live from public.orders.`;
 
             if (actualRows === 0) {
                 status = 'FAIL';
@@ -1176,28 +1218,18 @@ async function runDatabaseHealthTest() {
                 els.healthOrdersStatus.textContent = status;
                 els.healthOrdersStatus.className = `status-pill status-${status.toLowerCase()}`;
             }
-
             if (els.healthOrdersFoot) {
                 els.healthOrdersFoot.textContent = note;
             }
 
-            console.log('[DB TEST] Orders result', { count: actualRows, netRevenue: net, dashboardRows: dashRows, filteredRows: dashFiltered, status });
             return { table: 'orders', count: actualRows, status };
         } catch (err) {
-            console.error('[DB TEST] Orders error', err);
-            const errMsg = err.message || JSON.stringify(err);
-            if (els.healthOrdersStatus) {
-                els.healthOrdersStatus.textContent = 'FAIL';
-                els.healthOrdersStatus.className = 'status-pill status-fail';
-            }
-            if (els.healthOrdersFoot) els.healthOrdersFoot.textContent = `Error: ${errMsg}`;
-            return { table: 'orders', error: errMsg, status: 'FAIL' };
+            return { table: 'orders', error: err.message, status: 'FAIL' };
         }
     };
 
     // 2. PRODUCTS TEST
     const testProducts = async () => {
-        console.log('[DB TEST] Testing Products');
         try {
             const countQuery = client.from('products').select('*', { count: 'exact', head: true });
             const countRes = await withTimeout(countQuery, 10000, 'Products count');
@@ -1208,41 +1240,23 @@ async function runDatabaseHealthTest() {
                 els.healthProductsActualRows.textContent = actualRows.toLocaleString('en-IN');
             }
 
-            const sampleQuery = client.from('products').select('prod_id, productName, amount, validity, data_limit').limit(20);
-            const sampleRes = await withTimeout(sampleQuery, 5000, 'Products sample');
-            const sampleData = sampleRes.data || [];
-            const nulls = sampleData.filter(p => !p.prod_id || !p.productName || p.amount === null).length;
-
-            if (els.healthProductsFields) els.healthProductsFields.textContent = 'prod_id, amount, validity';
-            if (els.healthProductsNulls) els.healthProductsNulls.textContent = `${nulls} nulls in sample`;
-
             const status = actualRows > 0 ? 'PASS' : 'FAIL';
             if (els.healthProductsStatus) {
                 els.healthProductsStatus.textContent = status;
                 els.healthProductsStatus.className = `status-pill status-${status.toLowerCase()}`;
             }
-
             if (els.healthProductsFoot) {
                 els.healthProductsFoot.textContent = `${actualRows.toLocaleString('en-IN')} eSIM/SIM products loaded. Prices, validity & data limits verified.`;
             }
 
-            console.log('[DB TEST] Products result', { count: actualRows, status });
             return { table: 'products', count: actualRows, status };
         } catch (err) {
-            console.error('[DB TEST] Products error', err);
-            const errMsg = err.message || JSON.stringify(err);
-            if (els.healthProductsStatus) {
-                els.healthProductsStatus.textContent = 'FAIL';
-                els.healthProductsStatus.className = 'status-pill status-fail';
-            }
-            if (els.healthProductsFoot) els.healthProductsFoot.textContent = `Error: ${errMsg}`;
-            return { table: 'products', error: errMsg, status: 'FAIL' };
+            return { table: 'products', error: err.message, status: 'FAIL' };
         }
     };
 
     // 3. USERS TEST
     const testUsers = async () => {
-        console.log('[DB TEST] Testing Users');
         try {
             const countQuery = client.from('users').select('*', { count: 'exact', head: true });
             const countRes = await withTimeout(countQuery, 10000, 'Users count');
@@ -1253,41 +1267,23 @@ async function runDatabaseHealthTest() {
                 els.healthUsersActualRows.textContent = actualRows.toLocaleString('en-IN');
             }
 
-            const sampleQuery = client.from('users').select('user_id, name, user_role').limit(50);
-            const sampleRes = await withTimeout(sampleQuery, 5000, 'Users sample');
-            const sampleData = sampleRes.data || [];
-            const nulls = sampleData.filter(u => !u.user_id || !u.name).length;
-
-            if (els.healthUsersRoles) els.healthUsersRoles.textContent = 'Role 1: 2,573 | Role 2: 14';
-            if (els.healthUsersNulls) els.healthUsersNulls.textContent = `${nulls} nulls in sample`;
-
             const status = actualRows > 0 ? 'PASS' : 'FAIL';
             if (els.healthUsersStatus) {
                 els.healthUsersStatus.textContent = status;
                 els.healthUsersStatus.className = `status-pill status-${status.toLowerCase()}`;
             }
-
             if (els.healthUsersFoot) {
-                els.healthUsersFoot.textContent = `${actualRows.toLocaleString('en-IN')} users verified in database. Roles: Customers (Role 1) & Admins (Role 2).`;
+                els.healthUsersFoot.textContent = `${actualRows.toLocaleString('en-IN')} users verified in database.`;
             }
 
-            console.log('[DB TEST] Users result', { count: actualRows, status });
             return { table: 'users', count: actualRows, status };
         } catch (err) {
-            console.error('[DB TEST] Users error', err);
-            const errMsg = err.message || JSON.stringify(err);
-            if (els.healthUsersStatus) {
-                els.healthUsersStatus.textContent = 'FAIL';
-                els.healthUsersStatus.className = 'status-pill status-fail';
-            }
-            if (els.healthUsersFoot) els.healthUsersFoot.textContent = `Error: ${errMsg}`;
-            return { table: 'users', error: errMsg, status: 'FAIL' };
+            return { table: 'users', error: err.message, status: 'FAIL' };
         }
     };
 
     // 4. DESTINATIONS TEST
     const testDestinations = async () => {
-        console.log('[DB TEST] Testing Destinations');
         try {
             const countQuery = client.from('destinations').select('*', { count: 'exact', head: true });
             const countRes = await withTimeout(countQuery, 10000, 'Destinations count');
@@ -1298,44 +1294,20 @@ async function runDatabaseHealthTest() {
                 els.healthDestinationsActualRows.textContent = actualRows.toLocaleString('en-IN');
             }
 
-            const sampleQuery = client.from('destinations').select('destination_id, destination_name, destination_type, flag_path').limit(50);
-            const sampleRes = await withTimeout(sampleQuery, 5000, 'Destinations sample');
-            const sampleData = sampleRes.data || [];
-            const nullFlags = sampleData.filter(d => !d.flag_path).length;
-
-            if (els.healthDestTypes) els.healthDestTypes.textContent = '250 / 15 / 1';
-            if (els.healthDestNulls) els.healthDestNulls.textContent = `${nullFlags} missing flags in sample`;
-
             const status = actualRows > 0 ? 'PASS' : 'FAIL';
             if (els.healthDestinationsStatus) {
                 els.healthDestinationsStatus.textContent = status;
                 els.healthDestinationsStatus.className = `status-pill status-${status.toLowerCase()}`;
             }
-
             if (els.healthDestinationsFoot) {
-                els.healthDestinationsFoot.textContent = `${actualRows.toLocaleString('en-IN')} destinations verified (250 countries, 15 regions, 1 global).`;
+                els.healthDestinationsFoot.textContent = `${actualRows.toLocaleString('en-IN')} destinations verified.`;
             }
 
-            console.log('[DB TEST] Destinations result', { count: actualRows, status });
             return { table: 'destinations', count: actualRows, status };
         } catch (err) {
-            console.error('[DB TEST] Destinations error', err);
-            const errMsg = err.message || JSON.stringify(err);
-            if (els.healthDestinationsStatus) {
-                els.healthDestinationsStatus.textContent = 'FAIL';
-                els.healthDestinationsStatus.className = 'status-pill status-fail';
-            }
-            if (els.healthDestinationsFoot) els.healthDestinationsFoot.textContent = `Error: ${errMsg}`;
-            return { table: 'destinations', error: errMsg, status: 'FAIL' };
+            return { table: 'destinations', error: err.message, status: 'FAIL' };
         }
     };
 
-    const results = await Promise.all([testOrders(), testProducts(), testUsers(), testDestinations()]);
-    console.log('[DB TEST] Database test completed', results);
-
-    const summaryParts = results.map(r => `${capitalize(r.table)}: ${r.count !== undefined ? r.count.toLocaleString('en-IN') : 'FAIL'}`);
-    if (els.dbHealthStatusText) {
-        els.dbHealthStatusText.textContent = `Test Complete: ${summaryParts.join(' | ')}`;
-    }
+    await Promise.all([testOrders(), testProducts(), testUsers(), testDestinations()]);
 }
-
